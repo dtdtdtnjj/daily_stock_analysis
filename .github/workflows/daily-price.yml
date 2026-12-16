@@ -1,0 +1,83 @@
+name: 每日股价速报
+
+on:
+  schedule:
+    - cron: '20 10 * * 1-5'   # 周一至周五 北京时间 18:20
+  workflow_dispatch:
+
+jobs:
+  price-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 拉收盘价并推送飞书
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+        run: |
+          pip install -q yfinance requests
+          python - <<'PYEOF'
+          import os
+          import requests
+          import yfinance as yf
+
+          TICKERS = {
+              "688008.SS": "澜起科技(A)",
+              "688521.SS": "芯原股份(A)",
+              "688256.SS": "寒武纪(A)",
+              "01879.HK":  "曦智科技(H)",
+              "09903.HK":  "天数智芯(H)",
+              "06082.HK":  "壁仞科技(H)",
+              "3443.TW":   "创意电子(TW)",
+              "3661.TW":   "世芯-KY(TW)",
+              "3035.TW":   "智原科技(TW)",
+              "NVDA":      "英伟达(US)",
+              "AVGO":      "博通(US)",
+              "AMD":       "AMD(US)",
+          }
+
+          def tencent_quote(code):
+              if code.endswith(".SS"):
+                  tc = "sh" + code[:6]
+              elif code.endswith(".SZ"):
+                  tc = "sz" + code[:6]
+              elif code.endswith(".HK"):
+                  tc = "hk" + code[:5]
+              else:
+                  return None
+              r = requests.get("https://qt.gtimg.cn/q=" + tc, timeout=10)
+              parts = r.text.split("~")
+              if len(parts) > 32 and parts[3]:
+                  return float(parts[3]), float(parts[32])
+              return None
+
+          lines, failed = [], []
+          for code, name in TICKERS.items():
+              close = None
+              prev = None
+              try:
+                  s = yf.download(code, period="5d", auto_adjust=True, progress=False)["Close"].dropna()
+                  if len(s) >= 2:
+                      close, prev = float(s.iloc[-1]), float(s.iloc[-2])
+              except Exception:
+                  pass
+              if close is None:
+                  try:
+                      q = tencent_quote(code)
+                      if q:
+                          close, prev = q
+                  except Exception:
+                      pass
+              if close is None or prev is None:
+                  failed.append(name)
+                  continue
+              pct = (close / prev - 1) * 100
+              arrow = "🔴" if pct >= 0 else "🟢"
+              lines.append(arrow + " " + name + ": " + format(close, ".2f") + " (" + format(pct, "+.2f") + "%)")
+
+          text = "📊 半导体自选股收盘速报\n" + "\n".join(lines)
+          if failed:
+              text += "\n\n⚠️ 获取失败: " + "、".join(failed)
+          r = requests.post(os.environ["FEISHU_WEBHOOK_URL"],
+                            json={"msg_type": "text", "content": {"text": text}}, timeout=15)
+          print("feishu:", r.status_code)
+          PYEOF
