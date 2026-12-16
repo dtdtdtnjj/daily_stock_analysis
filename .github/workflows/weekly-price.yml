@@ -1,0 +1,271 @@
+name: 每周股价简报
+
+on:
+  schedule:
+    - cron: '30 0 * * 4'   # UTC 00:30 周四 = 北京时间周四 08:30（美股周三已收盘）
+  workflow_dispatch:
+
+jobs:
+  weekly-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 拉周线并推送飞书
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+        run: |
+          pip install -q yfinance requests
+          python - <<'PYEOF'
+          import os
+          import time
+          from datetime import datetime, timedelta, timezone
+          import requests
+          import yfinance as yf
+
+          BJ = timezone(timedelta(hours=8))
+          today = datetime.now(BJ).date()
+          offset = (today.weekday() - 2) % 7
+          this_wed = today - timedelta(days=offset)
+          prev_wed = this_wed - timedelta(days=7)
+
+          TICKERS = {
+              "688008.SS": "澜起科技(A)",
+              "688521.SS": "芯原股份(A)",
+              "688256.SS": "寒武纪(A)",
+              "01879.HK":  "曦智科技(H)",
+              "09903.HK":  "天数智芯(H)",
+              "06082.HK":  "壁仞科技(H)",
+              "3443.TW":   "创意电子(TW)",
+              "3661.TW":   "世芯-KY(TW)",
+              "3035.TW":   "智原科技(TW)",
+              "NVDA":      "英伟达(US)",
+              "AVGO":      "博通(US)",
+              "AMD":       "AMD(US)",
+          }
+
+          MARKET_OF = {}
+          for code in TICKERS:
+              if code.endswith(".SS") or code.endswith(".SZ"):
+                  MARKET_OF[code] = "A"
+              elif code.endswith(".HK"):
+                  MARKET_OF[code] = "H"
+              elif code.endswith(".TW"):
+                  MARKET_OF[code] = "TW"
+              else:
+                  MARKET_OF[code] = "US"
+
+          def tencent_quote(code):
+              if code.endswith(".SS"):
+                  tc = "sh" + code[:6]
+              elif code.endswith(".SZ"):
+                  tc = "sz" + code[:6]
+              elif code.endswith(".HK"):
+                  tc = "hk" + code[:5]
+              else:
+                  return None
+              r = requests.get("https://qt.gtimg.cn/q=" + tc, timeout=10)
+              parts = r.text.split("~")
+              if len(parts) > 32 and parts[3] and parts[32]:
+                  return float(parts[3]), float(parts[32])
+              return None
+
+          def stooq_history(code):
+              if code.endswith(".TW"):
+                  s = code.replace(".TW", ".tw")
+              elif code.endswith(".HK"):
+                  s = code[:5] + ".hk"
+              elif "." not in code:
+                  s = code.lower() + ".us"
+              else:
+                  return None
+              url = "https://stooq.com/q/d/l/?s=" + s + "&i=d"
+              txt = requests.get(url, timeout=10).text
+              dates, closes, highs, lows = [], [], [], []
+              for ln in txt.strip().split("\n")[1:]:
+                  p = ln.split(",")
+                  if len(p) < 5:
+                      continue
+                  try:
+                      d = datetime.strptime(p[0], "%Y-%m-%d").date()
+                      c = float(p[4])
+                      hi = float(p[2])
+                      lo = float(p[3])
+                  except ValueError:
+                      continue
+                  dates.append(d)
+                  closes.append(c)
+                  highs.append(hi)
+                  lows.append(lo)
+              if len(dates) >= 2:
+                  return {"dates": dates, "close": closes, "high": highs, "low": lows}
+              return None
+
+          def get_with_retry(code, fetcher, tries=2, wait=3):
+              for i in range(tries):
+                  try:
+                      q = fetcher(code)
+                      if q:
+                          return q
+                  except Exception:
+                      pass
+                  if i < tries - 1:
+                      time.sleep(wait)
+              return None
+
+          hist = {}
+          try:
+              raw = yf.download(list(TICKERS), period="3mo", auto_adjust=True, progress=False)
+              closes_df = raw["Close"]
+              highs_df = raw["High"]
+              lows_df = raw["Low"]
+              for code in TICKERS:
+                  if code not in closes_df.columns:
+                      continue
+                  s = closes_df[code].dropna()
+                  if len(s) < 2:
+                      continue
+                  dates, cl, hi, lo = [], [], [], []
+                  for ts in s.index:
+                      d = ts.date() if hasattr(ts, "date") else ts
+                      c = float(s.loc[ts])
+                      try:
+                          h = float(highs_df[code].loc[ts])
+                      except Exception:
+                          h = c
+                      try:
+                          l = float(lows_df[code].loc[ts])
+                      except Exception:
+                          l = c
+                      dates.append(d)
+                      cl.append(c)
+                      hi.append(h if h == h else c)
+                      lo.append(l if l == l else c)
+                  hist[code] = {"dates": dates, "close": cl, "high": hi, "low": lo}
+          except Exception:
+              hist = {}
+
+          def week_stats(h):
+              dates = h["dates"]
+              close = h["close"]
+              idx_last = None
+              idx_prev = None
+              for i in range(len(dates)):
+                  if dates[i] <= this_wed:
+                      idx_last = i
+                  if dates[i] <= prev_wed:
+                      idx_prev = i
+              if idx_prev is None or idx_last is None or idx_last <= idx_prev:
+                  return None
+              start = close[idx_prev]
+              end = close[idx_last]
+              wk = (end / start - 1) * 100
+              n = idx_last - idx_prev
+              ups = 0
+              moves = []
+              for i in range(idx_prev + 1, idx_last + 1):
+                  ch = close[i] - close[i - 1]
+                  moves.append(ch)
+                  if ch > 0:
+                      ups += 1
+              downs = n - ups
+              win_hi = max(h["high"][i] for i in range(idx_prev + 1, idx_last + 1))
+              win_lo = min(h["low"][i] for i in range(idx_prev + 1, idx_last + 1))
+              amp = (win_hi - win_lo) / start * 100
+              half = max(1, n // 2)
+              first = sum(moves[:half]) / start * 100
+              second = sum(moves[half:]) / start * 100
+              if first > 1 and second > 1:
+                  path = "一路上扬"
+              elif first < -1 and second < -1:
+                  path = "持续走弱"
+              elif first > 1 and second < -1:
+                  path = "先扬后抑"
+              elif first < -1 and second > 1:
+                  path = "先抑后扬"
+              else:
+                  path = "反复拉锯"
+              return {"wk": wk, "start": start, "end": end, "n": n, "ups": ups,
+                      "downs": downs, "amp": amp, "path": path, "last_date": dates[idx_last]}
+
+          lines = []
+          stats_all = []
+          snapshot_only = []
+          failed = []
+          for code, name in TICKERS.items():
+              h = hist.get(code)
+              st = week_stats(h) if h else None
+              if st is None:
+                  h2 = get_with_retry(code, stooq_history, tries=2, wait=3)
+                  if h2:
+                      hist[code] = h2
+                      st = week_stats(h2)
+              if st is not None:
+                  arrow = "🔴" if st["wk"] >= 0 else "🟢"
+                  lines.append(arrow + " " + name + ": 周" + ("涨" if st["wk"] >= 0 else "跌")
+                               + format(st["wk"], "+.1f") + "%（" + format(st["start"], ".2f")
+                               + "→" + format(st["end"], ".2f") + "）"
+                               + "｜" + st["path"]
+                               + "｜振幅" + format(st["amp"], ".1f") + "%"
+                               + "｜" + str(st["n"]) + "日" + str(st["ups"]) + "涨" + str(st["downs"]) + "跌")
+                  stats_all.append((name, st["wk"]))
+              else:
+                  q = get_with_retry(code, tencent_quote, tries=2, wait=3)
+                  if q:
+                      snapshot_only.append(name + " " + format(q[0], ".2f"))
+                  else:
+                      failed.append(name)
+
+          def cutoff_part(key, label):
+              ds = []
+              for code, mk in MARKET_OF.items():
+                  if mk != key:
+                      continue
+                  h = hist.get(code)
+                  if h:
+                      cand = [d for d in h["dates"] if d <= this_wed]
+                      if cand:
+                          ds.append(max(cand))
+              if ds:
+                  d = max(ds)
+                  if d == this_wed:
+                      tag = "周三(" + d.strftime("%m-%d") + ")收盘"
+                  else:
+                      tag = "周三前最后交易日(" + d.strftime("%m-%d") + ")收盘"
+                  if key == "US":
+                      tag += "（北京时间周四凌晨）"
+                  return label + "截至" + tag
+              return label + "暂无历史数据"
+
+          header = "📅 半导体自选股周报（" + prev_wed.strftime("%m-%d") + " → " + this_wed.strftime("%m-%d") + " 收盘）"
+          cutoff = "🕐 口径: " + "｜".join([
+              cutoff_part("A", "A股"),
+              cutoff_part("H", "港股"),
+              cutoff_part("TW", "台股"),
+              cutoff_part("US", "美股"),
+          ])
+
+          overview = ""
+          if stats_all:
+              wks = [w for _, w in stats_all]
+              ups = sum(1 for w in wks if w > 0)
+              avg = sum(wks) / len(wks)
+              best = max(stats_all, key=lambda x: x[1])
+              worst = min(stats_all, key=lambda x: x[1])
+              overview = ("📈 组合概览: 平均" + format(avg, "+.1f") + "%｜" + str(ups)
+                           + "涨" + str(len(wks) - ups) + "跌｜领涨 " + best[0] + " "
+                           + format(best[1], "+.1f") + "%｜领跌 " + worst[0] + " "
+                           + format(worst[1], "+.1f") + "%")
+
+          text = header + "\n" + cutoff + "\n\n" + "\n".join(lines)
+          if overview:
+              text += "\n\n" + overview
+          if snapshot_only:
+              text += "\n\n⚠️ 周线数据不足（仅最新快照，行情源覆盖后自动纳入）: " + "、".join(snapshot_only)
+          if failed:
+              text += "\n\n⚠️ 获取失败: " + "、".join(failed)
+
+          print(text)
+          r = requests.post(os.environ["FEISHU_WEBHOOK_URL"],
+                            json={"msg_type": "text", "content": {"text": text}}, timeout=15)
+          print("feishu:", r.status_code)
+          PYEOF
