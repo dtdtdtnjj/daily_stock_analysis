@@ -5,43 +5,22 @@ on:
     - cron: '30 0 * * 4'   # UTC 00:30 周四 = 北京时间周四 08:30
   workflow_dispatch:
 
-permissions:
-  contents: write   # 允许把生成的图表提交回仓库
-
 jobs:
   weekly-report:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: 检出仓库
-        uses: actions/checkout@v5
-
-      - name: 安装中文字体（图表用）
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk
-
-      - name: 数据计算、绘图并推送飞书
+      - name: 数据计算并推送飞书
         env:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
         run: |
-          pip install -q yfinance requests matplotlib
+          pip install -q yfinance requests
           python - <<'PYEOF'
           import os
           import time
           from datetime import datetime, timedelta, timezone
           import requests
           import yfinance as yf
-          import matplotlib
-          matplotlib.use("Agg")
-          import matplotlib.pyplot as plt
-          import matplotlib.font_manager as fm
-
-          for fp in fm.findSystemFonts():
-              if "NotoSansCJK" in fp:
-                  fm.fontManager.addfont(fp)
-          matplotlib.rcParams["font.sans-serif"] = ["Noto Sans CJK SC", "Noto Sans CJK JP"]
-          matplotlib.rcParams["axes.unicode_minus"] = False
 
           BJ = timezone(timedelta(hours=8))
           today = datetime.now(BJ).date()
@@ -75,47 +54,39 @@ jobs:
               else:
                   MARKET_OF[code] = "US"
 
-          def tencent_quote(code):
+          def tencent_symbol(code):
               if code.endswith(".SS"):
-                  tc = "sh" + code[:6]
-              elif code.endswith(".SZ"):
-                  tc = "sz" + code[:6]
-              elif code.endswith(".HK"):
-                  tc = "hk" + code[:5]
-              else:
-                  return None
-              r = requests.get("https://qt.gtimg.cn/q=" + tc, timeout=10)
-              parts = r.text.split("~")
-              if len(parts) > 32 and parts[3] and parts[32]:
-                  return float(parts[3]), float(parts[32])
+                  return "sh" + code[:6]
+              if code.endswith(".SZ"):
+                  return "sz" + code[:6]
+              if code.endswith(".HK"):
+                  return "hk" + code[:5]
               return None
 
-          def stooq_history(code):
-              if code.endswith(".TW"):
-                  s = code.replace(".TW", ".tw")
-              elif "." not in code:
-                  s = code.lower() + ".us"
-              else:
+          def tencent_history(code):
+              # 腾讯历史日线（A股/港股通用），返回 dates/close/high/low
+              sym = tencent_symbol(code)
+              if not sym:
                   return None
-              url = "https://stooq.com/q/d/l/?s=" + s + "&i=d"
-              txt = requests.get(url, timeout=10).text
+              url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param="
+                     + sym + ",day,,,320,qfq")
+              r = requests.get(url, timeout=15, headers={"Referer": "https://gu.qq.com/"})
+              d = r.json().get("data", {}).get(sym, {})
+              arr = d.get("qfqday") or d.get("day") or []
               dates, closes, highs, lows = [], [], [], []
-              for ln in txt.strip().split("\n")[1:]:
-                  p = ln.split(",")
-                  if len(p) < 5:
-                      continue
+              for row in arr:
                   try:
-                      d = datetime.strptime(p[0], "%Y-%m-%d").date()
-                      c = float(p[4])
-                      hi = float(p[2])
-                      lo = float(p[3])
-                  except ValueError:
+                      dt = datetime.strptime(row[0], "%Y-%m-%d").date()
+                      c = float(row[2])
+                      hi = float(row[3])
+                      lo = float(row[4])
+                  except (ValueError, IndexError):
                       continue
-                  dates.append(d)
+                  dates.append(dt)
                   closes.append(c)
                   highs.append(hi)
                   lows.append(lo)
-              if len(dates) >= 2:
+              if len(dates) >= 6:
                   return {"dates": dates, "close": closes, "high": highs, "low": lows}
               return None
 
@@ -141,7 +112,7 @@ jobs:
                   if code not in closes_df.columns:
                       continue
                   s = closes_df[code].dropna()
-                  if len(s) < 2:
+                  if len(s) < 6:
                       continue
                   dates, cl, hi, lo = [], [], [], []
                   for ts in s.index:
@@ -207,34 +178,30 @@ jobs:
                       "downs": downs, "amp": amp, "path": path}
 
           market_lines = {"A": [], "H": [], "TW": [], "US": []}
-          wk_of = {}
-          snap_of = {}
+          wk_all = {}
           stats_all = []
           failed = []
           for code, name in TICKERS.items():
               h = hist.get(code)
               st = week_stats(h) if h else None
-              if st is None:
-                  h2 = get_with_retry(code, stooq_history, tries=2, wait=3)
+              if st is None and MARKET_OF[code] in ("A", "H"):
+                  # A股/港股：腾讯历史日线兜底
+                  h2 = get_with_retry(code, tencent_history, tries=2, wait=3)
                   if h2:
                       hist[code] = h2
                       st = week_stats(h2)
               if st is not None:
-                  wk_of[code] = st["wk"]
+                  wk_all[code] = st["wk"]
                   stats_all.append((name, st["wk"]))
                   arrow = "🔴" if st["wk"] >= 0 else "🟢"
                   line = (arrow + " " + name + ": 周" + ("涨" if st["wk"] >= 0 else "跌")
                           + format(st["wk"], "+.1f") + "%（" + format(st["start"], ".2f")
                           + "→" + format(st["end"], ".2f") + "）｜" + st["path"]
                           + "｜振幅" + format(st["amp"], ".1f") + "%｜"
-                          + str(st["ups"]) + "涨" + str(st["downs"]) + "跌")
+                          + str(st["n"]) + "日" + str(st["ups"]) + "涨" + str(st["downs"]) + "跌")
                   market_lines[MARKET_OF[code]].append(line)
               else:
-                  q = get_with_retry(code, tencent_quote, tries=2, wait=3)
-                  if q:
-                      snap_of[code] = q[0]
-                  else:
-                      failed.append(name)
+                  failed.append(name)
 
           def cutoff_part(key, label):
               ds = []
@@ -270,12 +237,13 @@ jobs:
               if market_lines[mk]:
                   body_parts.append(label)
                   body_parts.extend(market_lines[mk])
+                  mks = [wk_all[c] for c in TICKERS if MARKET_OF[c] == mk and c in wk_all]
+                  if mks:
+                      mu = sum(1 for w in mks if w > 0)
+                      mavg = sum(mks) / len(mks)
+                      body_parts.append("小结: " + str(mu) + "涨" + str(len(mks) - mu)
+                                        + "跌｜平均" + format(mavg, "+.1f") + "%")
                   body_parts.append("")
-          if snap_of:
-              snaps = "｜".join(TICKERS[c] + " " + format(v, ".2f") for c, v in snap_of.items())
-              body_parts.append("【港股·仅最新快照】")
-              body_parts.append(snaps + "（行情源覆盖周线后自动升级为完整简评）")
-              body_parts.append("")
           if stats_all:
               wks = [w for _, w in stats_all]
               ups = sum(1 for w in wks if w > 0)
@@ -289,71 +257,9 @@ jobs:
           if failed:
               body_parts.append("⚠️ 获取失败: " + "、".join(failed))
 
-          os.makedirs("charts", exist_ok=True)
-          chart_file = "charts/weekly-" + this_wed.strftime("%Y-%m-%d") + ".png"
-          fig, axes = plt.subplots(4, 3, figsize=(15, 12.5))
-          for ax, (code, name) in zip(axes.flat, TICKERS.items()):
-              h = hist.get(code)
-              wk = wk_of.get(code)
-              if h and len(h["dates"]) >= 6:
-                  dates = h["dates"]
-                  closes = h["close"]
-                  n = min(70, len(dates))
-                  d = dates[-n:]
-                  c = closes[-n:]
-                  ax.plot(range(len(c)), c, linewidth=1.2, color="#3a3a3a")
-                  hi_start = None
-                  for i, dd in enumerate(d):
-                      if dd > prev_wed:
-                          hi_start = i
-                          break
-                  if hi_start is None:
-                      hi_start = len(d) - 1
-                  if wk is None:
-                      face = "#aaaaaa"
-                  else:
-                      face = "#ff4d3d" if wk >= 0 else "#1fa35c"
-                  ax.axvspan(max(0, hi_start - 1) - 0.5, len(d) - 0.5, color=face, alpha=0.16)
-                  ticks = list(range(0, len(d), max(1, len(d) // 4)))
-                  ax.set_xticks(ticks)
-                  ax.set_xticklabels([d[i].strftime("%m-%d") for i in ticks], fontsize=7)
-                  ax.tick_params(axis="y", labelsize=7)
-                  ax.grid(alpha=0.25, linewidth=0.5)
-                  if wk is not None:
-                      tcolor = "#d8392b" if wk >= 0 else "#1fa35c"
-                      ax.set_title(name + "  周" + ("+" if wk >= 0 else "") + format(wk, ".1f") + "%",
-                                   fontsize=11, color=tcolor)
-                  else:
-                      ax.set_title(name, fontsize=11)
-              else:
-                  ax.set_xticks([])
-                  ax.set_yticks([])
-                  msg = name
-                  if code in snap_of:
-                      msg += "\n快照 " + format(snap_of[code], ".2f") + "\n暂无历史数据"
-                  else:
-                      msg += "\n暂无历史数据"
-                  ax.text(0.5, 0.5, msg, ha="center", va="center", fontsize=10, color="#999999")
-                  ax.set_title(name, fontsize=11, color="#999999")
-          fig.suptitle("半导体自选股周报 " + prev_wed.strftime("%m-%d") + " → " + this_wed.strftime("%m-%d")
-                       + "  （色块=本周区间，红=涨 绿=跌）", fontsize=14)
-          fig.tight_layout(rect=(0, 0, 1, 0.965))
-          fig.savefig(chart_file, dpi=110)
-          plt.close(fig)
-
-          chart_url = ("https://raw.githubusercontent.com/dtdtdtnjj/daily_stock_analysis/main/" + chart_file)
-          body_parts.append("📊 本周走势图: " + chart_url)
-
           text = "\n".join(body_parts)
           print(text)
           r = requests.post(os.environ["FEISHU_WEBHOOK_URL"],
                             json={"msg_type": "text", "content": {"text": text}}, timeout=15)
           print("feishu:", r.status_code)
           PYEOF
-
-      - name: 图表提交回仓库
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add charts/ || true
-          git diff --cached --quiet || (git commit -m "Add weekly chart" && git push)
